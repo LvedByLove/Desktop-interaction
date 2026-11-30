@@ -155,7 +155,7 @@ Rectangle {
     function canShowInput() {
         if (viewMode === "listening") return false
         if (viewMode === "transcript") return false
-        if (viewMode === "tts" && displayModel && displayModel.ttsVisible) return false
+        // 输入界面可临时接管 TTS 胶囊：只切换 UI，不中断播报。
         return true
     }
 
@@ -171,7 +171,11 @@ Rectangle {
         idleInputTimer.stop()
         inputText.text = ""
         inputText.focus = false
-        showLine()
+        if (displayModel && displayModel.ttsVisible) {
+            applyMode("tts")
+        } else {
+            showLine()
+        }
     }
 
     function toggleInput() {
