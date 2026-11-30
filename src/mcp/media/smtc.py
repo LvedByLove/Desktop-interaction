@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Windows 系统媒体会话（SMTC）读取与控制.
 
-原理与岛仔（xiaotang-daozai, MIT）一致：使用 Windows 10/11 的
-``GlobalSystemMediaTransportControlsSessionManager``。任何按系统规范注册媒体
+使用 Windows 10/11 的``GlobalSystemMediaTransportControlsSessionManager``。
+任何按系统规范注册媒体
 会话的播放器（网易云、QQ 音乐、酷狗、酷我、Spotify、Apple Music、浏览器等）
 都会出现在这里，可以直接读取歌名/歌手/进度并发送播放控制，不需要监听音频，
 也不需要注入目标进程。
