@@ -230,6 +230,11 @@ class PluginShortcutManager:
         try:
             if hasattr(key, "name"):
                 name = key.name.lower()
+                # pynput on Windows reports the physical Right Alt key as
+                # ``alt_gr`` (VK_RMENU), while the settings store ``alt_r``.
+                # Normalize it so Right Alt + L can match the saved shortcut.
+                if name == "alt_gr":
+                    return "alt_r"
                 # 保留带左右侧的修饰键名（ctrl_l / alt_r 等），
                 # 以便双修饰键组合区分左/右。
                 if name in (
