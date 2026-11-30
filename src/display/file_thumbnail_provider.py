@@ -1,8 +1,6 @@
 # -*- coding: utf-8 -*-
 """Windows Shell 内容缩略图 / 文件图标供给器.
 
-复刻岛仔（xiaotang-daozai, MIT）的置物架取图链路，优先级从高到低：
-
 1. 后台线程调用 ``IShellItemImageFactory::GetImage`` 取 96px **内容缩略图**
    （图片显示照片本身、视频显示首帧、PDF/Office 显示首页预览）；
    文件夹强制 ``SIIGBF_ICONONLY``，只要文件夹图标不要内容预览。
@@ -259,7 +257,7 @@ def _load_shell_image(path: str, size: int, is_dir: bool):
         # GDI 是 BGRA；QImage 的 RGBA8888 需要 RGBA。
         pixels = bytearray(buffer)
         pixels[0::4], pixels[2::4] = pixels[2::4], pixels[0::4]
-        # JPEG 之类缩略图 alpha 全为 0，视为完全不透明（与岛仔一致）。
+        # JPEG 之类缩略图 alpha 全为 0，视为完全不透明。
         if all(alpha == 0 for alpha in pixels[3::4]):
             pixels[3::4] = b"\xff" * (width * height)
         return bytes(pixels), width, height
