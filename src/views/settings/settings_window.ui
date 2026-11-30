@@ -358,7 +358,7 @@
              <item>
               <widget class="QLabel" name="wake_words_hint">
                <property name="text">
-                <string>提示: 每行输入一个唤醒词，如"小智"、"小美"</string>
+                <string>提示: 每行输入一个唤醒词，如"小智同学"、"小爱同学"</string>
                </property>
                <property name="styleSheet">
                 <string>color: #6b7280; font-size: 12px;</string>
