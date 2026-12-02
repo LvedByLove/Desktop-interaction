@@ -14,8 +14,13 @@ from .utils import AppMatcher
 
 logger = get_logger(__name__)
 
+# 匹配阈值（0-100）：低于该分数不认为是要找的应用
+_MATCH_THRESHOLD = 50
+# 存在强匹配时，只关闭强匹配的进程，避免误关同家族的其他产品
+_STRONG_MATCH_THRESHOLD = 70
 
-async def kill_application(args: Dict[str, Any]) -> bool:
+
+async def kill_application(args: Dict[str, Any]) -> str:
     """关闭应用程序.
 
     Args:
@@ -24,7 +29,8 @@ async def kill_application(args: Dict[str, Any]) -> bool:
             - force: 是否强制关闭（可选，默认False）
 
     Returns:
-        bool: 关闭是否成功
+        str: JSON 格式的结果。失败时会带上原因和当前在运行的应用，
+             便于模型向用户解释或换个名称重试。
     """
     try:
         app_name = args["app_name"]
@@ -36,40 +42,150 @@ async def kill_application(args: Dict[str, Any]) -> bool:
 
         if not running_apps:
             logger.warning(f"[AppKiller] 未找到正在运行的应用程序: {app_name}")
-            return False
+            return _failure_result(
+                app_name,
+                f"没有找到正在运行的「{app_name}」。可能是名称不一致、程序已经退出，"
+                "或者它是常驻托盘的后台程序。",
+            )
 
         # 按系统选择关闭策略
         system = platform.system()
         if system == "Windows":
-            # Windows使用复杂的分组关闭策略
-            success = await asyncio.to_thread(
+            result = await asyncio.to_thread(
                 _kill_windows_app_group, running_apps, app_name, force
             )
         else:
-            # macOS和Linux使用简单的逐个关闭策略
-            success_count = 0
-            for app in running_apps:
-                success = await asyncio.to_thread(_kill_app_sync, app, force, system)
-                if success:
-                    success_count += 1
-                    logger.info(
-                        f"[AppKiller] 成功关闭应用程序: {app['name']} (PID: {app.get('pid', 'N/A')})"
-                    )
-                else:
-                    logger.warning(
-                        f"[AppKiller] 关闭应用程序失败: {app['name']} (PID: {app.get('pid', 'N/A')})"
-                    )
-
-            success = success_count > 0
-            logger.info(
-                f"[AppKiller] 关闭操作完成，成功关闭 {success_count}/{len(running_apps)} 个进程"
+            result = await asyncio.to_thread(
+                _kill_other_platform, running_apps, force, system
             )
 
-        return success
+        return _build_result(app_name, running_apps, result, force, system)
 
+    except KeyError:
+        logger.error("[AppKiller] 缺少app_name参数")
+        return json.dumps(
+            {"success": False, "message": "缺少 app_name 参数"},
+            ensure_ascii=False,
+        )
     except Exception as e:
         logger.error(f"[AppKiller] 关闭应用程序时出错: {e}", exc_info=True)
-        return False
+        return json.dumps(
+            {"success": False, "message": f"关闭应用程序时出错: {e}"},
+            ensure_ascii=False,
+        )
+
+
+def _build_result(
+    app_name: str,
+    running_apps: List[Dict[str, Any]],
+    result: Dict[str, Any],
+    force: bool,
+    system: str,
+) -> str:
+    """把各平台的关闭结果统一成给模型看的 JSON."""
+    success = bool(result.get("success"))
+    closed_pids = result.get("closed_pids") or []
+    remaining_pids = result.get("remaining_pids") or []
+    method = result.get("method") or "none"
+
+    payload: Dict[str, Any] = {
+        "success": success,
+        "app_name": app_name,
+        "matched_processes": len(running_apps),
+        "closed_processes": len(closed_pids),
+        "method": method,
+    }
+
+    if success:
+        payload["message"] = f"已关闭「{app_name}」"
+        logger.info(f"[AppKiller] 成功关闭 {app_name}: {payload['message']}")
+        return json.dumps(payload, ensure_ascii=False)
+
+    # 失败时补充可操作的原因
+    remaining_apps = [
+        app for app in running_apps if app.get("pid") in set(remaining_pids)
+    ]
+    elevated = [app for app in remaining_apps if app.get("elevated")]
+    has_window = [app for app in remaining_apps if app.get("has_window")]
+
+    if elevated:
+        payload["reason"] = "权限不足"
+        payload["message"] = (
+            f"「{app_name}」以管理员身份运行，当前助手权限不够，无法关闭。"
+            "请以管理员身份重启助手，或让用户手动关闭。"
+        )
+    elif has_window and not force:
+        payload["reason"] = "可能需要用户确认"
+        payload["message"] = (
+            f"已向「{app_name}」发送关闭请求，但它仍未退出，"
+            "通常是在等待用户确认（例如提示保存文件）。"
+            "可以稍后再检查一次，或确认用户希望强制关闭。"
+        )
+    elif remaining_pids:
+        payload["reason"] = "进程未退出"
+        payload["message"] = f"「{app_name}」的进程仍在运行，未能关闭。"
+    else:
+        payload["reason"] = "未知"
+        payload["message"] = f"关闭「{app_name}」失败。"
+
+    payload["remaining_pids"] = remaining_pids
+    logger.warning(f"[AppKiller] 关闭失败 {app_name}: {payload['message']}")
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _failure_result(app_name: str, message: str) -> str:
+    """没有匹配到任何进程时的返回内容，附带当前有窗口的应用供模型参考."""
+    payload: Dict[str, Any] = {
+        "success": False,
+        "app_name": app_name,
+        "matched_processes": 0,
+        "reason": "未找到运行中的程序",
+        "message": message,
+    }
+
+    if platform.system() == "Windows":
+        try:
+            from .windows import process_enumerator
+
+            if process_enumerator.is_supported():
+                payload["running_applications"] = (
+                    process_enumerator.visible_application_summary()
+                )
+                payload["message"] += " 当前有窗口的程序见 running_applications。"
+        except Exception as e:
+            logger.debug(f"[AppKiller] 获取运行中应用摘要失败: {e}")
+
+    return json.dumps(payload, ensure_ascii=False)
+
+
+def _kill_other_platform(
+    running_apps: List[Dict[str, Any]], force: bool, system: str
+) -> Dict[str, Any]:
+    """macOS / Linux 的逐个关闭策略，结果结构与 Windows 保持一致."""
+    closed_pids: List[int] = []
+    remaining_pids: List[int] = []
+
+    for app in running_apps:
+        pid = app.get("pid")
+        if not pid:
+            continue
+        if _kill_app_sync(app, force, system):
+            closed_pids.append(pid)
+            logger.info(
+                f"[AppKiller] 成功关闭应用程序: {app.get('name')} (PID: {pid})"
+            )
+        else:
+            remaining_pids.append(pid)
+            logger.warning(
+                f"[AppKiller] 关闭应用程序失败: {app.get('name')} (PID: {pid})"
+            )
+
+    return {
+        "success": bool(closed_pids) and not remaining_pids,
+        "method": "forced" if force else "graceful",
+        "closed_pids": closed_pids,
+        "remaining_pids": remaining_pids,
+    }
 
 
 async def list_running_applications(args: Dict[str, Any]) -> str:
@@ -126,18 +242,25 @@ async def _find_running_applications(app_name: str) -> List[Dict[str, Any]]:
         # 获取所有正在运行的应用程序
         all_apps = await asyncio.to_thread(_list_running_apps_sync, "")
 
-        # 使用统一匹配器找到最佳匹配
-        matched_apps = []
-
+        # 用统一匹配器找到所有相关进程（同一应用的多个进程一起处理）
+        scored = []
         for app in all_apps:
             score = AppMatcher.match_application(app_name, app)
-            if score >= 50:  # 匹配度阈值
-                matched_apps.append(app)
+            if score >= _MATCH_THRESHOLD:
+                scored.append((score, app))
 
-        # 按匹配度排序
-        matched_apps.sort(
-            key=lambda x: AppMatcher.match_application(app_name, x), reverse=True
-        )
+        scored.sort(key=lambda item: item[0], reverse=True)
+        matched_apps = [app for _, app in scored]
+
+        # 只保留最佳匹配的应用：避免"关闭 QQ"把 QQ 音乐等旁系进程一起关掉
+        best_score = scored[0][0] if scored else 0
+        if best_score >= _STRONG_MATCH_THRESHOLD:
+            filtered = [
+                app
+                for _, app in scored
+                if AppMatcher.match_application(app_name, app) >= _STRONG_MATCH_THRESHOLD
+            ]
+            matched_apps = filtered
 
         logger.info(f"[AppKiller] 找到 {len(matched_apps)} 个匹配的运行应用")
         return matched_apps
@@ -214,7 +337,7 @@ def _kill_app_sync(app: Dict[str, Any], force: bool, system: str) -> bool:
 
 def _kill_windows_app_group(
     apps: List[Dict[str, Any]], app_name: str, force: bool
-) -> bool:
+) -> Dict[str, Any]:
     """Windows系统的分组关闭策略.
 
     Args:
@@ -223,7 +346,7 @@ def _kill_windows_app_group(
         force: 是否强制关闭
 
     Returns:
-        bool: 关闭是否成功
+        关闭结果字典（见 windows.killer.kill_application_group）
     """
     try:
         from .windows.killer import kill_application_group
@@ -231,7 +354,12 @@ def _kill_windows_app_group(
         return kill_application_group(apps, app_name, force)
     except Exception as e:
         logger.error(f"[AppKiller] Windows分组关闭失败: {e}")
-        return False
+        return {
+            "success": False,
+            "method": "none",
+            "closed_pids": [],
+            "remaining_pids": [app.get("pid") for app in apps if app.get("pid")],
+        }
 
 
 def get_system_killer():

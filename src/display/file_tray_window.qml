@@ -238,6 +238,16 @@ Rectangle {
         return i >= 0 ? s.slice(i + 1) : s
     }
 
+    // 扩展名（用于缩略图加载前的占位标签）：取最后一个点之后的部分。
+    // 目录名里可能有 "3.14" 这样的点，但 base name 末段以外都不算扩展名，
+    // 这里只关心显示效果，简单截断到 3 个字符即可。
+    function fileExt(path) {
+        var name = fileBasename(path)
+        var i = name.lastIndexOf(".")
+        if (i <= 0 || i === name.length - 1) return ""
+        return name.slice(i + 1).toUpperCase().slice(0, 3)
+    }
+
     function refreshSize() {
         if (trayVisible) {
             root.radius = 20
@@ -601,13 +611,43 @@ Rectangle {
                                 color: "transparent"
                                 border.width: 0
 
+                                // 缩略图未就绪时的占位：同尺寸浅色块 + 扩展名，
+                                // 避免首次拖入时图标位出现白色/空白闪烁。
+                                // 缩略图就绪后由 Image 淡入覆盖。
+                                Rectangle {
+                                    id: iconPlaceholder
+
+                                    anchors.fill: parent
+                                    radius: 9
+                                    color: root.surfaceHoverColor
+                                    visible: trayThumb.status !== Image.Ready
+
+                                    Text {
+                                        anchors.centerIn: parent
+                                        text: root.fileExt(model.path)
+                                        font.family: "Microsoft YaHei UI"
+                                        font.pixelSize: 9
+                                        font.weight: Font.DemiBold
+                                        color: root.secondaryTextColor
+                                    }
+                                }
+
                                 Image {
+                                    id: trayThumb
+
                                     anchors.fill: parent
                                     source: model.icon
                                     fillMode: Image.PreserveAspectFit
                                     asynchronous: true
                                     // 以最终显示尺寸解码，避免先解 96px 再缩到 40px
                                     sourceSize: Qt.size(40, 40)
+                                    // URL 为空（尚未生成）时保持占位，不显示破图
+                                    visible: source.toString().length > 0
+                                    opacity: status === Image.Ready ? 1 : 0
+
+                                    Behavior on opacity {
+                                        NumberAnimation { duration: 120; easing.type: Easing.OutCubic }
+                                    }
                                 }
                             }
 

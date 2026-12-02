@@ -98,6 +98,8 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
     EXPANDED_SIZE = (320, 280)
     DEFAULT_FONT_SIZE = 12
     QUIT_TIMEOUT_MS = 3000
+    # 中转站离屏预热：等场景图初始化完成后再恢复隐藏的等待时长。
+    TRAY_PREWARM_SETTLE_MS = 250
 
     def __init__(self):
         super().__init__()
@@ -134,6 +136,8 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         self.tray_root = None
         self.tray_qml = None
         self._tray_geometry_anim = None
+        # 离屏预热进行中：此时窗口属性为 WA_DontShowOnScreen，show() 不可见
+        self._tray_prewarm_pending = False
         # 最近一次 QML 请求的中转站窗口目标矩形
         self._tray_target_rect = None
         # 收缩回待机短横线的几何动画结束后，需要隐藏窗口
@@ -830,6 +834,9 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
             self._setup_interactions()
             await self._finalize_startup()
             self._start_drag_watcher()
+            # 启动收尾：把中转站窗口与缩略图链路的一次性冷启动开销提前付掉，
+            # 让用户第一次拖入文件时图标立即可见（延迟到界面稳定后再做）。
+            QTimer.singleShot(400, self._prewarm_tray_window)
         except Exception as e:
             self.logger.error(f"GUI启动失败: {e}", exc_info=True)
             raise
@@ -1042,6 +1049,108 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.tray_qml)
 
+    def _prewarm_tray_window(self):
+        """在启动阶段预热中转站窗口，消除首次拖入时的一次性卡顿。
+
+        首次 ``show()`` 要付出本进程唯一一次的 Qt Quick 场景图初始化代价
+        （Renderer/D3D11 后端 + GL 上下文 + 委托首次实例化，实测 ~38ms），
+        用户感知就是「面板已经展开，但图标还是白的，卡一下才出来」。
+
+        这里用 ``WA_DontShowOnScreen`` 让窗口离屏跑完一次完整的场景图初始化，
+        再恢复属性——之后真正 show() 只需 ~5ms（实测）。窗口全程不闪现。
+
+        同时预热缩略图链路：Shell 缩略图栈首次查询约 70ms，每个工作线程的
+        首次 COM 调用约 20ms，QFileIconProvider 首次约 50ms。这些都与具体
+        文件无关，提前用几个真实样本跑一遍即可。
+        """
+        if not (self.tray_root and self.tray_qml):
+            return
+        # 预热期间用户可能已经拖入文件：此时窗口处于离屏状态，
+        # 直接 show() 会「展开但看不见」，由 _finish_tray_prewarm 兜住。
+        self._tray_prewarm_pending = True
+        try:
+            self.tray_root.setAttribute(Qt.WA_DontShowOnScreen, True)
+            # 组件自身尺寸为 0，给一个和真实弹出时接近的尺寸，
+            # 让布局和委托走完真实的创建路径。
+            self.tray_root.resize(600, 320)
+            self.tray_root.show()
+        except Exception as e:
+            self.logger.debug(f"中转站离屏预热失败: {e}")
+            self._finish_tray_prewarm()
+            return
+
+        # 让场景图完成初始化后再恢复隐藏状态：单次事件循环即可让
+        # QQuickWidget 完成 initialize/首帧准备（实测 200ms 内足够）。
+        QTimer.singleShot(self.TRAY_PREWARM_SETTLE_MS, self._finish_tray_prewarm)
+
+    def _finish_tray_prewarm(self):
+        """结束离屏预热并恢复窗口的常规显示状态（可重入）。"""
+        if not self._tray_prewarm_pending:
+            return
+        self._tray_prewarm_pending = False
+        self._prewarm_thumbnails()
+        if not self.tray_root:
+            return
+        try:
+            self.tray_root.setAttribute(Qt.WA_DontShowOnScreen, False)
+            # 预热结束不代表面板要出现：只有用户此刻确实要它才保留可见，
+            # 否则收回隐藏态，避免启动时闪出一个空面板。
+            if self._tray_wanted_visible():
+                self.tray_root.show()
+                self.tray_root.raise_()
+            else:
+                self.tray_root.hide()
+                self.tray_root.resize(1, 1)
+        except Exception as e:
+            self.logger.debug(f"中转站预热收尾失败: {e}")
+
+    def _tray_wanted_visible(self) -> bool:
+        """中转站此刻是否应当可见（QML 侧的唤醒条 / 面板任一存在即为真）。"""
+        root_object = self.tray_qml.rootObject() if self.tray_qml else None
+        if root_object is None:
+            return False
+        try:
+            return bool(
+                root_object.property("wakeVisible")
+                or root_object.property("trayVisible")
+            )
+        except RuntimeError:
+            return False
+
+    def _prewarm_thumbnails(self):
+        """预热缩略图链路：样本取程序自身资源，保证路径一定存在。"""
+        try:
+            samples = []
+            assets_dir = find_assets_dir()
+            if assets_dir:
+                for sub in ("image/Redstone.png", "image/Redstone.ico"):
+                    candidate = assets_dir / sub
+                    if candidate.exists():
+                        samples.append(str(candidate))
+            if not samples:
+                # 兜底：用本模块文件自身（一定存在），只为触发 Shell 缩略图栈。
+                samples.append(str(Path(__file__).resolve()))
+            self._file_icon_provider.prewarm(samples)
+        except Exception as e:
+            self.logger.debug(f"缩略图预热失败: {e}")
+
+    def _prewarm_thumbnails(self):
+        """预热缩略图链路：样本取程序自身资源，保证路径一定存在。"""
+        try:
+            samples = []
+            assets_dir = find_assets_dir()
+            if assets_dir:
+                for sub in ("image/Redstone.png", "image/Redstone.ico"):
+                    candidate = assets_dir / sub
+                    if candidate.exists():
+                        samples.append(str(candidate))
+            if not samples:
+                # 兜底：用本模块文件自身（一定存在），只为触发 Shell 缩略图栈。
+                samples.append(str(Path(__file__).resolve()))
+            self._file_icon_provider.prewarm(samples)
+        except Exception as e:
+            self.logger.debug(f"缩略图预热失败: {e}")
+
     def show_media_controls(self):
         """右键歌词胶囊：原地向下展开 / 收起播放面板。"""
         if self.qml_widget is None:
@@ -1196,10 +1305,20 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
 
         self.logger.debug("文件中转站信号连接设置完成")
 
+    def _begin_tray_show(self):
+        """中转站与第一次真正显示窗口之间的公共前置处理。
+
+        离屏预热尚未结束时窗口带着 ``WA_DontShowOnScreen``，直接 show()
+        会出现「面板已展开但看不见」。这里先结束预热，把属性恢复回来。
+        """
+        if self._tray_prewarm_pending:
+            self._finish_tray_prewarm()
+
     def _show_tray_window(self):
         """显示中转站窗口（保持顶层，不抢焦点），首次显示时做淡入。"""
         if not self.tray_root:
             return
+        self._begin_tray_show()
         root_object = self.tray_qml.rootObject() if self.tray_qml else None
         was_visible = self.tray_root.isVisible()
         if not was_visible:
@@ -1376,6 +1495,7 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         if not self.tray_root:
             self._show_tray_window()
             return
+        self._begin_tray_show()
         start_rect = self._main_standby_line_rect()
         target_rect = self._tray_target_rect
         if start_rect is None or target_rect is None:

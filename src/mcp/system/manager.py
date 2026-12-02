@@ -300,10 +300,22 @@ class SystemToolsManager:
                 "4. User says 'close QQ', 'quit Chrome', 'stop music player', etc.\n\n"
                 "Parameters:\n"
                 "- app_name: Name of the application to close (e.g., 'QQ', 'Chrome', 'Calculator')\n"
-                "- force: Set to true for force-kill unresponsive applications (default: false)\n\n"
-                "The tool will find all running processes matching the application name and "
-                "attempt to close them gracefully. If force=true, it will use system kill "
-                "commands to immediately terminate the processes.",
+                "- force: Set to true only when the user explicitly asks to force-close an "
+                "unresponsive application (default: false, which asks the app to close "
+                "normally so it can save data)\n\n"
+                "Chinese names and common aliases are supported, e.g. 微信/WeChat, "
+                "网易云音乐, 计算器, QQ音乐.\n\n"
+                "Returns a JSON object with 'success' and 'message'. When success is false, "
+                "read 'reason' and 'message' and tell the user the actual cause instead of "
+                "retrying blindly. Common cases:\n"
+                "- reason=未找到运行中的程序: the app is not running, or the name does not "
+                "match. Check 'running_applications' in the result and retry with a name "
+                "from that list if needed.\n"
+                "- reason=可能需要用户确认: the app is waiting for user confirmation (e.g. "
+                "a save dialog). Tell the user to finish that dialog; only pass force=true "
+                "if the user explicitly agrees to lose unsaved data.\n"
+                "- reason=权限不足: the app runs as administrator. Ask the user to restart "
+                "this assistant as administrator or close it manually.",
                 killer_props,
                 kill_application,
             )
