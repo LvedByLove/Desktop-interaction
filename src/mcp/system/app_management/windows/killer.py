@@ -1,6 +1,16 @@
 """Windows系统应用程序关闭器.
 
-提供Windows平台下的应用程序关闭功能
+提供Windows平台下的应用程序关闭功能。
+
+关闭过程分三步，每一步都用真实进程状态确认结果，而不是只看 taskkill 的退出码：
+
+1. 优雅关闭：向目标进程的顶层窗口发送 WM_CLOSE（相当于用户点关闭按钮），
+   应用有机会保存数据、执行退出流程；
+2. 等待退出：轮询确认进程是否真的消失（最多等待 2.5 秒）；
+3. 强制关闭：只有调用方明确要求强制关闭时，才用 taskkill /F /T 结束进程树。
+
+旧实现直接用 `taskkill /IM 名字.exe` 并按退出码判断成败，会出现两类误报：
+应用弹了"是否保存"对话框没退出也报成功，以及窗口属于子进程时整条落空。
 """
 
 import json
@@ -11,527 +21,287 @@ from src.utils.logging_config import get_logger
 from src.utils.subprocess_utils import run_hidden
 
 from ..utils import AppMatcher
+from . import process_enumerator
 
 logger = get_logger(__name__)
 
+# 优雅关闭的等待时间（秒）
+_GRACEFUL_CLOSE_TIMEOUT = 2.5
+_FORCE_CLOSE_TIMEOUT = 3.0
+
+# 匹配阈值：低于该分数不认为是用户要找的应用
+_MATCH_THRESHOLD = 50
+
 
 def list_running_applications(filter_name: str = "") -> List[Dict[str, Any]]:
-    """
-    列出Windows上正在运行的应用程序.
-    """
-    apps = []
+    """列出Windows上正在运行的应用程序.
 
-    # 方法1: 使用优化的PowerShell扫描（优先选择，最快最准确）
-    try:
-        logger.debug("[WindowsKiller] 使用优化的PowerShell扫描进程")
-        # 更简洁高效的PowerShell脚本
-        powershell_script = """
-        Get-Process | Where-Object {
-            $_.ProcessName -notmatch '^(dwm|winlogon|csrss|smss|wininit|services|lsass|svchost|spoolsv|taskhostw|explorer|fontdrvhost|dllhost|conhost|sihost|runtimebroker)$' -and
-            ($_.MainWindowTitle -or $_.ProcessName -match '(chrome|firefox|edge|qq|wechat|notepad|calc|typora|vscode|pycharm|feishu|qqmusic)')
-        } | Select-Object Id, ProcessName, MainWindowTitle, Path | ConvertTo-Json
-        """
+    Args:
+        filter_name: 可选的应用名称过滤条件
 
-        result = run_hidden(
-            ["powershell", "-Command", powershell_script],
-            capture_output=True,
-            text=True,
-            timeout=8,
+    Returns:
+        匹配的进程信息列表
+    """
+    if process_enumerator.is_supported():
+        apps = _list_with_native_api()
+    else:
+        logger.warning("[WindowsKiller] 原生枚举不可用，回退到 PowerShell 扫描")
+        apps = _list_with_powershell()
+
+    if filter_name:
+        apps = [
+            app
+            for app in apps
+            if AppMatcher.match_application(filter_name, app) >= _MATCH_THRESHOLD
+        ]
+        apps.sort(
+            key=lambda app: AppMatcher.match_application(filter_name, app),
+            reverse=True,
         )
-
-        if result.returncode == 0 and result.stdout.strip():
-            try:
-                process_data = json.loads(result.stdout)
-                if isinstance(process_data, dict):
-                    process_data = [process_data]
-
-                for proc in process_data:
-                    proc_name = proc.get("ProcessName", "")
-                    pid = proc.get("Id", 0)
-                    window_title = proc.get("MainWindowTitle", "")
-                    exe_path = proc.get("Path", "")
-
-                    if proc_name and pid:
-                        # 应用过滤条件
-                        if not filter_name or _matches_process_name(
-                            filter_name, proc_name, window_title, exe_path
-                        ):
-                            apps.append(
-                                {
-                                    "pid": int(pid),
-                                    "name": proc_name,
-                                    "display_name": f"{proc_name}.exe",
-                                    "command": exe_path or f"{proc_name}.exe",
-                                    "window_title": window_title,
-                                    "type": "application",
-                                }
-                            )
-
-                if apps:
-                    logger.info(
-                        f"[WindowsKiller] PowerShell扫描成功，找到 {len(apps)} 个进程"
-                    )
-                    return _deduplicate_and_sort_apps(apps)
-
-            except json.JSONDecodeError as e:
-                logger.debug(f"[WindowsKiller] PowerShell JSON解析失败: {e}")
-
-    except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
-        logger.warning(f"[WindowsKiller] PowerShell进程扫描失败: {e}")
-
-    # 方法2: 使用简化的tasklist命令（备选方案）
-    if not apps:
-        try:
-            logger.debug("[WindowsKiller] 使用简化tasklist命令")
-            result = run_hidden(
-                ["tasklist", "/fo", "csv"],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-
-            if result.returncode == 0:
-                lines = result.stdout.strip().split("\n")[1:]  # 跳过标题行
-
-                for line in lines:
-                    try:
-                        # 解析CSV格式
-                        parts = [p.strip('"') for p in line.split('","')]
-                        if len(parts) >= 2:
-                            image_name = parts[0]
-                            pid = parts[1]
-
-                            # 基本过滤
-                            if not image_name.lower().endswith(".exe"):
-                                continue
-
-                            app_name = image_name.replace(".exe", "")
-
-                            # 过滤系统进程
-                            if _is_system_process(app_name):
-                                continue
-
-                            # 应用过滤条件
-                            if not filter_name or _matches_process_name(
-                                filter_name, app_name, "", image_name
-                            ):
-                                apps.append(
-                                    {
-                                        "pid": int(pid),
-                                        "name": app_name,
-                                        "display_name": image_name,
-                                        "command": image_name,
-                                        "type": "application",
-                                    }
-                                )
-                    except (ValueError, IndexError):
-                        continue
-
-            if apps:
-                logger.info(
-                    f"[WindowsKiller] tasklist扫描成功，找到 {len(apps)} 个进程"
-                )
-                return _deduplicate_and_sort_apps(apps)
-
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
-            logger.warning(f"[WindowsKiller] tasklist命令失败: {e}")
-
-    # 方法3: 使用wmic作为最后备选
-    if not apps:
-        try:
-            logger.debug("[WindowsKiller] 使用wmic命令")
-            result = run_hidden(
-                [
-                    "wmic",
-                    "process",
-                    "get",
-                    "ProcessId,Name,ExecutablePath",
-                    "/format:csv",
-                ],
-                capture_output=True,
-                text=True,
-                timeout=5,
-            )
-
-            if result.returncode == 0:
-                lines = result.stdout.strip().split("\n")[1:]  # 跳过标题行
-
-                for line in lines:
-                    parts = line.split(",")
-                    if len(parts) >= 3:
-                        try:
-                            exe_path = parts[1].strip() if len(parts) > 1 else ""
-                            name = parts[2].strip() if len(parts) > 2 else ""
-                            pid = parts[3].strip() if len(parts) > 3 else ""
-
-                            if name.lower().endswith(".exe") and pid.isdigit():
-                                app_name = name.replace(".exe", "")
-
-                                if _is_system_process(app_name):
-                                    continue
-
-                                # 应用过滤条件
-                                if not filter_name or _matches_process_name(
-                                    filter_name, app_name, "", exe_path
-                                ):
-                                    apps.append(
-                                        {
-                                            "pid": int(pid),
-                                            "name": app_name,
-                                            "display_name": name,
-                                            "command": exe_path or name,
-                                            "type": "application",
-                                        }
-                                    )
-                        except (ValueError, IndexError):
-                            continue
-
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
-            logger.warning(f"[WindowsKiller] wmic进程扫描失败: {e}")
 
     return _deduplicate_and_sort_apps(apps)
 
 
+def _list_with_native_api() -> List[Dict[str, Any]]:
+    """用 psutil/win32 原生枚举（约 25ms）."""
+    try:
+        apps = process_enumerator.collect_running_processes(include_background=True)
+        logger.debug(f"[WindowsKiller] 原生枚举到 {len(apps)} 个进程")
+        return apps
+    except Exception as e:
+        logger.error(f"[WindowsKiller] 原生枚举失败: {e}")
+        return []
+
+
+def _list_with_powershell() -> List[Dict[str, Any]]:
+    """PowerShell 备用扫描（原生枚举不可用时）."""
+    apps: List[Dict[str, Any]] = []
+    powershell_script = (
+        "[Console]::OutputEncoding=[System.Text.Encoding]::UTF8; "
+        "Get-Process | Where-Object { $_.MainWindowTitle } | "
+        "Select-Object Id, ProcessName, MainWindowTitle, Path | ConvertTo-Json"
+    )
+
+    try:
+        result = run_hidden(
+            ["powershell", "-NoProfile", "-Command", powershell_script],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            encoding="utf-8",
+            errors="replace",
+        )
+        if result.returncode != 0 or not result.stdout.strip():
+            return apps
+
+        process_data = json.loads(result.stdout)
+        if isinstance(process_data, dict):
+            process_data = [process_data]
+
+        for proc in process_data:
+            proc_name = proc.get("ProcessName", "")
+            pid = proc.get("Id", 0)
+            if not proc_name or not pid:
+                continue
+            window_title = proc.get("MainWindowTitle", "")
+            exe_path = proc.get("Path") or ""
+            apps.append(
+                {
+                    "pid": int(pid),
+                    "name": proc_name,
+                    "display_name": proc_name,
+                    "command": exe_path or f"{proc_name}.exe",
+                    "window_title": window_title or "",
+                    "window_titles": [window_title] if window_title else [],
+                    "has_window": bool(window_title),
+                    "type": "application",
+                }
+            )
+    except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
+        logger.warning(f"[WindowsKiller] PowerShell进程扫描失败: {e}")
+    except json.JSONDecodeError as e:
+        logger.warning(f"[WindowsKiller] PowerShell JSON解析失败: {e}")
+
+    return apps
+
+
 def kill_application_group(
-    apps: List[Dict[str, Any]], app_name: str, force: bool
-) -> bool:
+    apps: List[Dict[str, Any]],
+    app_name: str,
+    force: bool,
+) -> Dict[str, Any]:
     """按分组关闭Windows应用程序.
 
     Args:
-        apps: 匹配的应用程序进程列表
-        app_name: 应用程序名称
+        apps: 匹配到的应用程序进程列表
+        app_name: 用户请求的应用名称
         force: 是否强制关闭
 
     Returns:
-        bool: 关闭是否成功
+        关闭结果字典:
+            - success: 是否确实已关闭
+            - method: "graceful" / "forced" / "none"
+            - closed_pids: 已确认退出的 PID
+            - remaining_pids: 仍在运行的 PID
     """
-    try:
-        logger.info(
-            f"[WindowsKiller] 开始分组关闭Windows应用: {app_name}, 找到 {len(apps)} 个相关进程"
+    pids = [int(app["pid"]) for app in apps if app.get("pid")]
+    if not pids:
+        return {"success": False, "method": "none", "closed_pids": [], "remaining_pids": []}
+
+    logger.info(
+        f"[WindowsKiller] 开始关闭 {app_name}，共 {len(pids)} 个进程，强制关闭={force}"
+    )
+
+    elevated = [app for app in apps if app.get("elevated")]
+    if elevated and not process_enumerator.is_self_elevated():
+        logger.warning(
+            f"[WindowsKiller] {len(elevated)} 个目标进程以管理员权限运行，"
+            "当前助手未提权，可能无法关闭"
         )
 
-        # 1. 首先尝试按应用名称整体关闭（推荐方法）
-        success = _kill_by_image_name(apps, force)
-        if success:
-            logger.info(f"[WindowsKiller] 成功通过应用名称整体关闭: {app_name}")
-            return True
+    # 1. 优雅关闭
+    _post_close_to_windows(pids)
+    remaining = _wait_until_exited(pids, _GRACEFUL_CLOSE_TIMEOUT)
+    if not remaining:
+        logger.info(f"[WindowsKiller] 优雅关闭成功: {app_name}")
+        return {
+            "success": True,
+            "method": "graceful",
+            "closed_pids": pids,
+            "remaining_pids": [],
+        }
 
-        # 2. 如果整体关闭失败，尝试智能分组关闭
-        success = _kill_by_process_groups(apps, force)
-        if success:
-            logger.info(f"[WindowsKiller] 成功通过进程分组关闭: {app_name}")
-            return True
+    # 2. 强制关闭（仅在明确要求时）
+    if force:
+        _force_kill(remaining)
+        still_running = _wait_until_exited(remaining, _FORCE_CLOSE_TIMEOUT)
+        return {
+            "success": not still_running,
+            "method": "forced",
+            "closed_pids": [pid for pid in pids if pid not in still_running],
+            "remaining_pids": still_running,
+        }
 
-        # 3. 最后尝试逐个关闭（兜底方案）
-        success = _kill_individual_processes(apps, force)
-        logger.info(f"[WindowsKiller] 通过逐个关闭完成: {app_name}, 成功: {success}")
-        return success
-
-    except Exception as e:
-        logger.error(f"[WindowsKiller] Windows分组关闭失败: {e}")
-        return False
+    logger.info(
+        f"[WindowsKiller] 优雅关闭未完成: {app_name}，仍在运行的 PID: {remaining}"
+    )
+    return {
+        "success": False,
+        "method": "graceful",
+        "closed_pids": [pid for pid in pids if pid not in remaining],
+        "remaining_pids": remaining,
+    }
 
 
 def kill_application(pid: int, force: bool) -> bool:
     """
     在Windows上关闭单个应用程序.
     """
-    try:
-        logger.info(
-            f"[WindowsKiller] 尝试关闭Windows应用程序，PID: {pid}, 强制关闭: {force}"
-        )
+    result = kill_application_group(
+        [{"pid": pid, "name": str(pid)}], f"PID {pid}", force
+    )
+    return bool(result.get("success"))
 
-        if force:
-            # 强制关闭
+
+def _post_close_to_windows(pids: List[int]) -> int:
+    """向目标进程的可见顶层窗口发送 WM_CLOSE，返回发送数量."""
+    if not pids:
+        return 0
+    try:
+        import win32con
+        import win32gui
+        import win32process
+    except Exception as e:
+        logger.debug(f"[WindowsKiller] win32gui 不可用，跳过窗口关闭: {e}")
+        return 0
+
+    target = set(pids)
+    sent = {"count": 0}
+
+    def _callback(hwnd, _):
+        try:
+            if not win32gui.IsWindowVisible(hwnd):
+                return True
+            _, pid = win32process.GetWindowThreadProcessId(hwnd)
+            if pid not in target:
+                return True
+            if not win32gui.GetWindowText(hwnd):
+                return True
+            win32gui.PostMessage(hwnd, win32con.WM_CLOSE, 0, 0)
+            sent["count"] += 1
+        except Exception:
+            pass
+        return True
+
+    try:
+        win32gui.EnumWindows(_callback, None)
+    except Exception as e:
+        logger.debug(f"[WindowsKiller] 发送 WM_CLOSE 失败: {e}")
+        return 0
+
+    logger.debug(f"[WindowsKiller] 已向 {sent['count']} 个窗口发送 WM_CLOSE")
+    return sent["count"]
+
+
+def _force_kill(pids: List[int]) -> None:
+    """用 taskkill /F /T 强制结束进程树."""
+    for pid in pids:
+        try:
             result = run_hidden(
-                ["taskkill", "/PID", str(pid), "/F"],
+                ["taskkill", "/PID", str(pid), "/F", "/T"],
                 capture_output=True,
                 text=True,
                 timeout=10,
             )
-        else:
-            # 正常关闭
-            result = run_hidden(
-                ["taskkill", "/PID", str(pid)],
-                capture_output=True,
-                text=True,
-                timeout=10,
-            )
-
-        success = result.returncode == 0
-
-        if success:
-            logger.info(f"[WindowsKiller] 成功关闭应用程序，PID: {pid}")
-        else:
-            logger.warning(
-                f"[WindowsKiller] 关闭应用程序失败，PID: {pid}, 错误信息: {result.stderr}"
-            )
-
-        return success
-
-    except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
-        logger.error(f"[WindowsKiller] Windows关闭应用程序异常，PID: {pid}, 错误: {e}")
-        return False
+            if result.returncode != 0:
+                hint = process_enumerator.killer_error_hint(result.stderr or "")
+                logger.warning(
+                    f"[WindowsKiller] 强制关闭失败 PID {pid}: "
+                    f"{(result.stderr or '').strip()} {hint}"
+                )
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
+            logger.warning(f"[WindowsKiller] 强制关闭异常 PID {pid}: {e}")
 
 
-def _matches_process_name(
-    filter_name: str, proc_name: str, window_title: str = "", exe_path: str = ""
-) -> bool:
-    """
-    智能匹配进程名称.
-    """
+def _wait_until_exited(pids: List[int], timeout: float) -> List[int]:
+    """轮询等待进程退出，返回仍然存活的 PID 列表."""
+    import time
+
+    alive = list(pids)
+    deadline = time.time() + timeout
+    while alive and time.time() < deadline:
+        alive = [pid for pid in alive if _pid_exists(pid)]
+        if not alive:
+            break
+        time.sleep(0.15)
+    return alive
+
+
+def _pid_exists(pid: int) -> bool:
     try:
-        # 构造应用信息对象
-        app_info = {
-            "name": proc_name,
-            "display_name": proc_name,
-            "window_title": window_title,
-            "command": exe_path,
-        }
+        import psutil
 
-        # 使用统一匹配器，匹配度大于30即认为匹配
-        score = AppMatcher.match_application(filter_name, app_info)
-        return score >= 30
-
+        return psutil.pid_exists(pid)
     except Exception:
-        # 兜底简化实现
-        filter_lower = filter_name.lower()
-        proc_lower = proc_name.lower()
-
-        return (
-            filter_lower == proc_lower
-            or filter_lower in proc_lower
-            or (window_title and filter_lower in window_title.lower())
-        )
-
-
-def _is_system_process(proc_name: str) -> bool:
-    """
-    判断是否为系统进程.
-    """
-    system_processes = {
-        "dwm",
-        "winlogon",
-        "csrss",
-        "smss",
-        "wininit",
-        "services",
-        "lsass",
-        "svchost",
-        "spoolsv",
-        "explorer",
-        "taskhostw",
-        "fontdrvhost",
-        "dllhost",
-        "ctfmon",
-        "audiodg",
-        "conhost",
-        "sihost",
-        "shellexperiencehost",
-        "startmenuexperiencehost",
-        "runtimebroker",
-        "applicationframehost",
-        "searchui",
-        "cortana",
-        "useroobebroker",
-        "lockapp",
-    }
-
-    return proc_name.lower() in system_processes
+        return process_enumerator.pid_alive(pid)
 
 
 def _deduplicate_and_sort_apps(apps: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     """
     去重并排序应用程序列表.
     """
-    # 按PID去重
     seen_pids = set()
     unique_apps = []
     for app in apps:
-        if app["pid"] not in seen_pids:
-            seen_pids.add(app["pid"])
-            unique_apps.append(app)
+        pid = app.get("pid")
+        if pid in seen_pids:
+            continue
+        seen_pids.add(pid)
+        unique_apps.append(app)
 
-    # 按名称排序
-    unique_apps.sort(key=lambda x: x["name"].lower())
-
-    logger.info(
-        f"[WindowsKiller] 进程扫描完成，去重后找到 {len(unique_apps)} 个应用程序"
+    unique_apps.sort(
+        key=lambda x: (not x.get("has_window", False), (x.get("name") or "").lower())
     )
+
+    logger.debug(f"[WindowsKiller] 进程扫描完成，去重后 {len(unique_apps)} 个应用")
     return unique_apps
-
-
-def _kill_by_image_name(apps: List[Dict[str, Any]], force: bool) -> bool:
-    """
-    通过镜像名称整体关闭应用程序.
-    """
-    try:
-        # 获取主要的进程名称
-        image_names = set()
-        for app in apps:
-            name = app.get("name", "")
-            if name:
-                # 统一添加.exe后缀
-                if not name.lower().endswith(".exe"):
-                    name += ".exe"
-                image_names.add(name)
-
-        if not image_names:
-            return False
-
-        logger.info(f"[WindowsKiller] 尝试通过镜像名称关闭: {list(image_names)}")
-
-        # 按镜像名称关闭
-        success_count = 0
-        for image_name in image_names:
-            try:
-                if force:
-                    cmd = ["taskkill", "/IM", image_name, "/F", "/T"]  # /T关闭子进程树
-                else:
-                    cmd = ["taskkill", "/IM", image_name, "/T"]
-
-                result = run_hidden(cmd, capture_output=True, text=True, timeout=10)
-
-                if result.returncode == 0:
-                    success_count += 1
-                    logger.info(f"[WindowsKiller] 成功关闭镜像: {image_name}")
-                else:
-                    logger.debug(
-                        f"[WindowsKiller] 关闭镜像失败: {image_name}, 错误: {result.stderr}"
-                    )
-
-            except (subprocess.TimeoutExpired, subprocess.SubprocessError) as e:
-                logger.debug(f"[WindowsKiller] 关闭镜像异常: {image_name}, 错误: {e}")
-
-        return success_count > 0
-
-    except Exception as e:
-        logger.debug(f"[WindowsKiller] 镜像名称关闭异常: {e}")
-        return False
-
-
-def _kill_by_process_groups(apps: List[Dict[str, Any]], force: bool) -> bool:
-    """
-    按进程组智能关闭应用程序.
-    """
-    try:
-        # 按进程名称分组
-        process_groups = {}
-        for app in apps:
-            name = app.get("name", "")
-            if name:
-                base_name = _get_base_process_name(name)
-                if base_name not in process_groups:
-                    process_groups[base_name] = []
-                process_groups[base_name].append(app)
-
-        logger.info(
-            f"[WindowsKiller] 识别出 {len(process_groups)} 个进程组: {list(process_groups.keys())}"
-        )
-
-        # 为每个组识别主进程并关闭
-        success_count = 0
-        for group_name, group_apps in process_groups.items():
-            try:
-                # 找到主进程（通常是PPID最小的或者有窗口标题的）
-                main_process = _find_main_process(group_apps)
-
-                if main_process:
-                    # 关闭主进程（会带动子进程）
-                    pid = main_process.get("pid")
-                    if pid:
-                        success = kill_application(pid, force)
-                        if success:
-                            success_count += 1
-                            logger.info(
-                                f"[WindowsKiller] 成功关闭进程组 {group_name} 的主进程 (PID: {pid})"
-                            )
-                        else:
-                            # 如果主进程关闭失败，尝试关闭组内所有进程
-                            for app in group_apps:
-                                if kill_application(app.get("pid"), force):
-                                    success_count += 1
-
-            except Exception as e:
-                logger.debug(f"[WindowsKiller] 关闭进程组失败: {group_name}, 错误: {e}")
-
-        return success_count > 0
-
-    except Exception as e:
-        logger.debug(f"[WindowsKiller] 进程组关闭异常: {e}")
-        return False
-
-
-def _kill_individual_processes(apps: List[Dict[str, Any]], force: bool) -> bool:
-    """
-    逐个关闭进程（兜底方案）.
-    """
-    try:
-        logger.info(f"[WindowsKiller] 开始逐个关闭 {len(apps)} 个进程")
-
-        success_count = 0
-        for app in apps:
-            pid = app.get("pid")
-            if pid:
-                success = kill_application(pid, force)
-                if success:
-                    success_count += 1
-                    logger.debug(
-                        f"[WindowsKiller] 成功关闭进程: {app.get('name')} (PID: {pid})"
-                    )
-
-        logger.info(
-            f"[WindowsKiller] 逐个关闭完成，成功关闭 {success_count}/{len(apps)} 个进程"
-        )
-        return success_count > 0
-
-    except Exception as e:
-        logger.error(f"[WindowsKiller] 逐个关闭异常: {e}")
-        return False
-
-
-def _get_base_process_name(process_name: str) -> str:
-    """
-    获取基础进程名称（用于分组）.
-    """
-    try:
-        return AppMatcher.get_process_group(process_name)
-    except Exception:
-        # 兜底实现
-        name = process_name.lower().replace(".exe", "")
-        if "chrome" in name:
-            return "chrome"
-        elif "qq" in name and "music" not in name:
-            return "qq"
-        return name
-
-
-def _find_main_process(processes: List[Dict[str, Any]]) -> Dict[str, Any]:
-    """
-    在进程组中找到主进程.
-    """
-    if not processes:
-        return {}
-
-    # 策略1: 有窗口标题的进程通常是主进程
-    for proc in processes:
-        window_title = proc.get("window_title", "")
-        if window_title and window_title.strip():
-            return proc
-
-    # 策略2: PPID最小的进程（通常是父进程）
-    try:
-        main_proc = min(processes, key=lambda p: p.get("ppid", p.get("pid", 999999)))
-        return main_proc
-    except (ValueError, TypeError):
-        pass
-
-    # 策略3: PID最小的进程
-    try:
-        main_proc = min(processes, key=lambda p: p.get("pid", 999999))
-        return main_proc
-    except (ValueError, TypeError):
-        pass
-
-    # 兜底：返回第一个进程
-    return processes[0]

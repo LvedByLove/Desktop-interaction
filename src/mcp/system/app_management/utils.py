@@ -113,6 +113,65 @@ class AppMatcher:
         "iterm2": "iterm",
     }
 
+    # 应用概念表：概念 -> 各种写法（中英文、别名、进程名）.
+    #
+    # 关闭失败最常见的原因是"用户说的名字"和"进程名"对不上：
+    # 用户说"微信"，进程是 WeChat.exe / Weixin.exe；说"网易云音乐"，
+    # 进程是 cloudmusic.exe；说"计算器"，进程是 CalculatorApp.exe。
+    # 这里把同一应用的多种写法归到同一个概念下，匹配时按概念比较。
+    #
+    # 注意：不要把不同产品合并（例如 Word/Excel/幻灯片 各自独立，
+    # 浏览器的 Chrome/Edge/Firefox 也各自独立），否则会关错程序。
+    ALIAS_GROUPS = {
+        "wechat": ["wechat", "weixin", "微信"],
+        "wxwork": ["wxwork", "wework", "企业微信"],
+        "qq": ["qq", "qqnt", "tencentqq", "腾讯qq"],
+        "qqmusic": ["qqmusic", "qq music", "qq音乐"],
+        "cloudmusic": ["cloudmusic", "netease cloud music", "网易云音乐", "网易云"],
+        "dingtalk": ["dingtalk", "钉钉", "ding"],
+        "feishu": ["feishu", "lark", "飞书"],
+        "tencentmeeting": ["tencent meeting", "voovmeeting", "wemeetapp", "腾讯会议"],
+        "chrome": ["chrome", "googlechrome", "google chrome", "谷歌浏览器"],
+        "edge": ["msedge", "edge", "microsoft edge", "微软 edge", "微软edge"],
+        "firefox": ["firefox", "mozilla", "火狐"],
+        "vscode": ["code", "vscode", "visual studio code", "vs code"],
+        "cursor": ["cursor"],
+        "pycharm": ["pycharm", "pycharm64"],
+        "typora": ["typora"],
+        "notepad": ["notepad", "记事本"],
+        "notepadpp": ["notepad++", "notepadplusplus"],
+        "calculator": ["calc", "calculator", "calculatorapp", "计算器"],
+        "paint": ["mspaint", "paint", "画图"],
+        "explorer": ["explorer", "文件资源管理器"],
+        "taskmgr": ["taskmgr", "任务管理器"],
+        "controlpanel": ["control", "控制面板"],
+        "settings": ["systemsettings", "ms-settings", "设置"],
+        "terminal": ["windowsterminal", "wt", "terminal", "终端"],
+        "word": ["winword", "word", "microsoft word"],
+        "excel": ["excel", "microsoft excel"],
+        "powerpoint": ["powerpoint", "powerpnt", "ppt", "幻灯"],
+        "wps": ["wps", "wps office", "kingsoft"],
+        "mail": ["hxoutlook", "outlook", "winmail", "邮件"],
+        "photos": ["microsoft.photos", "photos", "照片"],
+        "bilibili": ["bilibili", "哔哩哔哩", "b站"],
+        "iqiyi": ["iqiyi", "爱奇艺"],
+        "youku": ["youku", "优酷"],
+        "thunder": ["thunder", "迅雷"],
+        "baidunetdisk": ["baidunetdisk", "百度网盘"],
+        "tencentvideo": ["qqlive", "tencentvideo", "腾讯视频"],
+        "potplayer": ["potplayer", "potplayermini64", "potplayermini"],
+        "steam": ["steam"],
+        "spotify": ["spotify"],
+        "discord": ["discord"],
+        "telegram": ["telegram"],
+        "slack": ["slack"],
+        "zoom": ["zoom"],
+    }
+
+    # 由 refresh_alias_index() 构建的反查索引
+    _alias_to_key: Dict[str, str] = {}
+    _aliases_by_length: List[str] = []
+
     @classmethod
     def normalize_name(cls, name: str) -> str:
         """
@@ -121,16 +180,111 @@ class AppMatcher:
         if not name:
             return ""
 
-        # 移除.exe后缀
-        name = name.lower().replace(".exe", "")
+        name = name.lower()
 
-        # 移除版本号和特殊字符
+        # 只移除文件名结尾的 .exe，避免把 "wechat.exe" 之外的词误伤
+        if name.endswith(".exe"):
+            name = name[:-4]
+
+        # 移除版本号（必须在移除分隔符之前，".venv" 这类名字不能被当成版本号）
         name = re.sub(r"\s+v?\d+[\.\d]*", "", name)
         name = re.sub(r"\s*\(\d+\)", "", name)
         name = re.sub(r"\s*\[.*?\]", "", name)
         name = " ".join(name.split())
 
         return name.strip()
+
+    @classmethod
+    def compact_name(cls, name: str) -> str:
+        """归一化并去掉所有分隔符与符号，用于跨写法比较.
+
+        例："Visual Studio Code" / "Code" / "code.exe" / "QQ音乐" / "qq music"
+        都能在这个维度上正确比较。
+        """
+        normalized = cls.normalize_name(name)
+        return re.sub(r"[^a-z0-9一-鿿]", "", normalized)
+
+    @classmethod
+    def _alias_key(cls, name: str) -> str:
+        """把名称映射到别名索引中的键（紧凑形式）."""
+        compact = cls.compact_name(name)
+        if not compact:
+            return ""
+
+        # 精确命中
+        if compact in cls._alias_to_key:
+            return compact
+
+        # 仅当查询本身是"包含别名的更长名字"时才算命中：
+        #   "qq音乐播放器" -> "qq音乐"（长查询包含短别名）
+        # 反过来（别名包含查询）不安全：查询 "qq" 会命中 "qqmusic" 别名，
+        # 导致关闭 QQ 时把 QQ 音乐一起关掉。
+        for alias in cls._aliases_by_length:
+            if alias and alias in compact:
+                return alias
+
+        return ""
+
+    @classmethod
+    def _concept(cls, name: str) -> str:
+        """取名称对应的"应用概念"，用于双向同义词比较."""
+        key = cls._alias_key(name)
+        if not key:
+            return ""
+        return cls._alias_to_key.get(key, key)
+
+    @classmethod
+    def _concept_exact(cls, name: str) -> str:
+        """仅当名称整体等于某个已知写法时返回其概念.
+
+        用于高置信度的"同一应用"判定："微信" 与 "WeChat.exe" 都整体命中别名，
+        而 "WordPad"、"WeixinVideo" 只是以别名开头，属于不同产品，不能算命中。
+        """
+        return cls._alias_to_key.get(cls.compact_name(name), "")
+
+    @classmethod
+    def _token_match(cls, target_compact: str, candidate_name: str) -> bool:
+        """按词边界判断 target 是否出现在候选名称里.
+
+        用裸子串会误伤："word" 在 "wordpad" 里、"excel" 在 "excelhelper" 里。
+        按分隔符切词后比较，"QQ Music" 里的 "qq" 能命中，"WordPad" 不能。
+        """
+        if not target_compact or not candidate_name:
+            return False
+
+        normalized = cls.normalize_name(candidate_name)
+        if cls.compact_name(normalized) == target_compact:
+            return True
+
+        tokens = re.split(r"[^a-z0-9一-鿿]+", normalized)
+        return any(token and token == target_compact for token in tokens)
+
+    @classmethod
+    def _same_concept(cls, target: str, candidate: str) -> bool:
+        """判断两个名称是否指向同一个应用概念."""
+        target_concept = cls._concept(target)
+        if not target_concept:
+            return False
+        candidate_concept = cls._concept(candidate)
+        return bool(candidate_concept) and candidate_concept == target_concept
+
+    @classmethod
+    def _related_concept(cls, target: str, candidate: str) -> bool:
+        """判断两个名称是否指向同一个应用家族的变体（阻断 "QQ" 命中 "QQ音乐"）. """
+        target_concept = cls._concept(target)
+        if not target_concept:
+            return False
+
+        candidate_lower = (candidate or "").lower()
+        if candidate_lower.endswith(".exe"):
+            candidate_lower = candidate_lower[:-4]
+
+        # 进程名以目标概念开头，但本身是另一个已登记概念，且该概念未指向同一个应用
+        if not candidate_lower.startswith(target_concept):
+            return False
+
+        candidate_concept = cls._concept(candidate)
+        return bool(candidate_concept) and candidate_concept != target_concept
 
     @classmethod
     def get_process_group(cls, process_name: str) -> str:
@@ -149,6 +303,42 @@ class AppMatcher:
                 return group
 
         return normalized
+
+    @classmethod
+    def _build_alias_index(cls, mappings: Dict[str, List[str]]) -> Dict[str, str]:
+        """构建 "别名 -> 概念" 索引，概念取映射键本身.
+
+        原实现只做"用户说法 -> 别名 -> 进程名"的单向匹配，导致中文说法
+        （"微信"、"网易云音乐"、"计算器"）永远匹配不到进程（WeChat、
+        cloudmusic、CalculatorApp）。这里补上反查方向。
+        """
+        index: Dict[str, str] = {}
+        for concept_key, aliases in mappings.items():
+            concept = cls.compact_name(concept_key)
+            if not concept:
+                continue
+            for alias in [concept_key, *aliases]:
+                compact_alias = cls.compact_name(alias)
+                if compact_alias:
+                    # setdefault 保证先注册的概念优先
+                    index.setdefault(compact_alias, concept)
+        return index
+
+    @classmethod
+    def refresh_alias_index(cls, extra_mappings: Optional[Dict[str, List[str]]] = None):
+        """重建别名索引；传入 extra_mappings 可追加运行时补充的映射."""
+        # 以 ALIAS_GROUPS 作为唯一数据源：若把 SPECIAL_MAPPINGS 也并进来，
+        # "calculator" 和 "calculatorapp" 会被注册成两个概念，中文说法就合并失败。
+        mappings: Dict[str, List[str]] = {
+            concept: list(aliases) for concept, aliases in cls.ALIAS_GROUPS.items()
+        }
+
+        for concept_key, aliases in (extra_mappings or {}).items():
+            mappings.setdefault(concept_key, []).extend(aliases)
+
+        cls._alias_to_key = cls._build_alias_index(mappings)
+        cls._aliases_by_length = sorted(cls._alias_to_key, key=len, reverse=True)
+        return cls._alias_to_key
 
     @classmethod
     def match_application(cls, target_name: str, app_info: Dict[str, Any]) -> int:
@@ -174,24 +364,55 @@ class AppMatcher:
         if target_lower == app_name or target_lower == display_name:
             return 100
 
-        # 2. 特殊映射匹配 (95-98分) - 优先匹配更具体的关键词
+        # 2. 特殊映射匹配 (95-98分) - 用紧凑比较，避免裸子串误命中
         best_special_score = 0
+        target_compact_pre = cls.compact_name(target_name)
 
         for key in cls.SPECIAL_MAPPINGS:
-            if key in target_lower or target_lower == key:
-                # 检查是否有匹配的别名
-                for alias in cls.SPECIAL_MAPPINGS[key]:
-                    if alias.lower() in app_name or alias.lower() in display_name:
-                        # 计算匹配度：更具体的匹配得分更高
-                        if target_lower == key:
-                            score = 98  # 精确匹配特殊映射键
-                        elif len(key) > len(target_lower) * 0.8:
-                            score = 97  # 长度相近的匹配
-                        else:
-                            score = 95  # 一般特殊映射匹配
+            key_compact = cls.compact_name(key)
+            if not key_compact or key_compact != target_compact_pre:
+                continue
 
-                        if score > best_special_score:
-                            best_special_score = score
+            # 检查是否有匹配的别名（按词边界比较，"Word" 不能命中 "WordPad"）
+            for alias in cls.SPECIAL_MAPPINGS[key]:
+                alias_compact = cls.compact_name(alias)
+                if not alias_compact:
+                    continue
+                if cls._token_match(alias_compact, app_name) or cls._token_match(
+                    alias_compact, display_name
+                ):
+                    # 命中别名时仍要排除同家族的其他产品
+                    if cls._related_concept(target_name, app_name):
+                        continue
+                    # 计算匹配度：更具体的匹配得分更高
+                    if target_compact_pre == key_compact:
+                        score = 98  # 精确匹配特殊映射键
+                    elif len(key_compact) > len(target_compact_pre) * 0.8:
+                        score = 97  # 长度相近的匹配
+                    else:
+                        score = 95  # 一般特殊映射匹配
+
+                    if score > best_special_score:
+                        best_special_score = score
+
+        # 2b. 双向同义词：用户用中文/别名说法，进程用另一种写法
+        #     例：target="微信" 进程名 "WeChat"；target="网易云音乐" 进程名 "cloudmusic"
+        #     只看查询里"是否含中文"决定门槛：
+        #       - 含中文：中文 2 个字就是明确的产品名（微信/飞书/钉钉/哔哩哔哩），门槛 2
+        #       - 纯英文/数字：可能是 "QQ"、"VLC" 这类同前缀产品，要求 >=3 个字符，
+        #         避免 "qq" 吞掉 "qq音乐"、"word" 吞掉 "wordpad"
+        target_compact = cls.compact_name(target_name)
+        has_cjk = bool(re.search(r"[一-鿿]", target_compact))
+        concept_len_threshold = 2 if has_cjk else 3
+        if not best_special_score and len(target_compact) >= concept_len_threshold:
+            if cls._concept_exact(target_name) and cls._concept_exact(target_name) == (
+                cls._concept_exact(app_name)
+            ):
+                best_special_score = 96
+            elif cls._concept_exact(target_name) and cls._concept_exact(
+                target_name
+            ) == cls._concept_exact(display_name):
+                best_special_score = 96
 
         if best_special_score > 0:
             return best_special_score
@@ -207,16 +428,40 @@ class AppMatcher:
         ):
             return 90
 
-        # 4. 包含匹配 (70-80分)
-        if target_lower in app_name:
-            return 80
-        if target_lower in display_name:
-            return 75
+        # 3b. 忽略分隔符后的相等匹配 (88分)
+        #     例："Visual Studio Code" vs "Code" 仍需靠别名，这里覆盖
+        #     "QQMusic" vs "qq music"、"Windows Terminal" vs "WindowsTerminal"
+        target_compact_all = cls.compact_name(target_name)
+        if target_compact_all and (
+            target_compact_all == cls.compact_name(app_info.get("name", ""))
+            or target_compact_all == cls.compact_name(app_info.get("display_name", ""))
+        ):
+            return 88
+
+        # 4. 名称维度匹配 (70-80分)
+        #    这里不再用裸子串判断："qq" 在 "qqmusic" 里、"word" 在 "wordpad" 里，
+        #    都会导致关闭 QQ 时把 QQ 音乐一起关掉。改为按词边界比较。
+        for candidate, score in ((app_name, 80), (display_name, 75)):
+            if not candidate:
+                continue
+            if cls._token_match(target_compact_all, candidate) and not (
+                cls._related_concept(target_name, candidate)
+            ):
+                return score
+
         if app_name and app_name in target_lower:
-            # 避免短名称误匹配长名称
-            if len(app_name) < len(target_lower) * 0.5:
-                return 50  # 降低分数
-            return 70
+            if not cls._related_concept(app_name, target_name):
+                # 避免短名称误匹配长名称
+                if len(app_name) < len(target_lower) * 0.5:
+                    return 50  # 降低分数
+                return 70
+
+        # 4b. 中文窗口标题子串匹配 (72分)
+        #     中文标题通常没有空格分隔，用归一化子串判断
+        #     例：target="哔哩哔哩" 标题 "哔哩哔哩 (゜-゜)つロ 干杯~"
+        if window_title and len(target_compact_all) >= 2:
+            if target_compact_all in cls.compact_name(window_title):
+                return 72
 
         # 5. 窗口标题匹配 (60分)
         if window_title and target_lower in window_title:
@@ -233,7 +478,6 @@ class AppMatcher:
             return 30
 
         return 0
-
     @classmethod
     def _fuzzy_match(cls, target: str, candidate: str) -> bool:
         """
@@ -245,6 +489,19 @@ class AppMatcher:
         # 移除所有非字母数字字符进行比较
         target_clean = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]", "", target)
         candidate_clean = re.sub(r"[^a-zA-Z0-9\u4e00-\u9fff]", "", candidate)
+
+        if not target_clean or not candidate_clean:
+            return False
+
+        # 单侧长度不足 3 时不做模糊匹配：
+        #   "qq" vs "qqmusic"、"word" vs "wordpad" 这类前缀相同的不同产品
+        #   必须交给精确/概念匹配判定，否则会关错程序。
+        if min(len(target_clean), len(candidate_clean)) < 3:
+            return target_clean == candidate_clean
+
+        # 同一应用家族的其它产品（QQ vs QQ音乐）不算模糊命中
+        if cls._related_concept(target, candidate):
+            return False
 
         return target_clean in candidate_clean or candidate_clean in target_clean
 
@@ -411,3 +668,7 @@ def get_system_scanner():
     else:
         logger.warning(f"[AppUtils] 不支持的系统: {system}")
         return None
+
+
+# 模块加载时构建一次别名反查索引
+AppMatcher.refresh_alias_index()

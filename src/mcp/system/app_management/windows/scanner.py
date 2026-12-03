@@ -110,12 +110,45 @@ def scan_running_applications() -> List[Dict[str, str]]:
     if platform.system() != "Windows":
         return []
 
+    # 优先用进程内原生枚举：tasklist /v 在进程多时经常超过 10 秒超时，
+    # 直接返回空列表会让"有什么程序在运行"完全查不到。
+    from . import process_enumerator
+
+    if process_enumerator.is_supported():
+        try:
+            apps: List[Dict[str, str]] = []
+            for item in process_enumerator.collect_running_processes(
+                include_background=False
+            ):
+                apps.append(
+                    {
+                        "pid": item["pid"],
+                        "name": item["name"],
+                        "display_name": item["display_name"],
+                        "command": item["command"],
+                        "window_title": item["window_title"],
+                        "type": "application",
+                    }
+                )
+            logger.info(f"[WindowsScanner] 原生枚举到 {len(apps)} 个运行中应用")
+            return apps
+        except Exception as e:
+            logger.warning(f"[WindowsScanner] 原生枚举失败，回退 tasklist: {e}")
+
+    return _scan_running_applications_tasklist()
+
+
+def _scan_running_applications_tasklist() -> List[Dict[str, str]]:
+    """tasklist 备用扫描（原生枚举不可用时）."""
     apps = []
 
     try:
         # 使用tasklist命令获取进程信息
         result = run_hidden(
-            ["tasklist", "/fo", "csv", "/v"], capture_output=True, text=True, timeout=10
+            ["tasklist", "/fo", "csv", "/v"],
+            capture_output=True,
+            text=True,
+            timeout=10,
         )
 
         if result.returncode == 0:
