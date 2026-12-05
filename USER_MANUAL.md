@@ -44,3 +44,14 @@ B- 源码运行main.py，具体参考项目开发及开发环境运行说明见 
 ## 文件中转站
 <img src="other_resources/image7.png" alt="文件中转站"/>
 文件中转站在屏幕正上方显示，通过选中文件/文件夹拖动到顶部触发，为了防止文件。文件夹数量太多，默认限制每次拖入不超过50个文件，总文件数不超过80个
+
+### 文件中转站快捷键操作
+1.鼠标左键可以拖动文件进入文件托盘或者移动文件位置
+
+2.CTRL + 鼠标左键：从文件托盘复制文件
+
+3.鼠标右键点击文件托盘文件：移除文件（不删除原文件）
+<video src="<video controls src="assets/videos/wjzzz_compressed.mp4" title="Title"></video>"
+      controls
+      width="600">
+</video>

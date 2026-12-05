@@ -84,7 +84,10 @@
   <img src="other_resources/image7.png" alt="Desktop-interaction 文件中转站界面截图"/>
 </p>
 <p>（文件中转站界面默认在屏幕正上方）</P>
-
+<video src="assets/videos/wjzzz_compressed.mp4"
+      controls
+      width="600">
+</video>
 -  可以把日常频繁移动、复制的文件 / 文件夹放置到中转站
 -  不需要频繁切换窗口也可以实现文件位置交换
 -  适合桌面文件整理、批量移动、多窗口操作场景
