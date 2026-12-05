@@ -84,7 +84,11 @@
   <img src="other_resources/image7.png" alt="Desktop-interaction 文件中转站界面截图"/>
 </p>
 <p>（文件中转站界面默认在屏幕正上方）</P>
-<video src="assets/videos/wjzzz_compressed.mp4"
+<video src="
+
+https://github.com/user-attachments/assets/4ff2365b-eb3a-4a8e-bb86-d276724ad030
+
+"
       controls
       width="600">
 </video>
