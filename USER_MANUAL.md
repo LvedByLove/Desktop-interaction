@@ -51,5 +51,3 @@ B- 源码运行main.py，具体参考项目开发及开发环境运行说明见 
 2.CTRL + 鼠标左键：从文件托盘复制文件
 
 3.鼠标右键点击文件托盘文件：移除文件（不删除原文件）
-<video src="<video controls src="assets/videos/wjzzz_compressed.mp4" title="Title">"controlswidth="600">
-</video>
