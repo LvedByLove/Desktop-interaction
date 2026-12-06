@@ -345,6 +345,15 @@ class UIPlugin(Plugin):
             return False
         if not self._music_lyrics_user_visible:
             return False
+        # 输入框/对话记录等其它形态正在占用胶囊时不抢占；
+        # 只同步待显示的歌词，等输入框收起后由 hideInput() 自然切回歌词形态
+        mode = self._display_view_mode()
+        if mode and mode not in ("hidden", "tts"):
+            if hasattr(self.display, "set_music_lyrics_active"):
+                self.display.set_music_lyrics_active(True)
+            if hasattr(self.display, "update_tts_text"):
+                await self.display.update_tts_text(text)
+            return False
 
         await self._show_music_lyrics_capsule(text)
         return True
@@ -425,13 +434,18 @@ class UIPlugin(Plugin):
         if self._tts_owner == "tts" or self._is_listening_view():
             return True
 
-        if self._tts_owner == "music":
+        # 歌词正占用胶囊：owner 可能已被清理（如输入框收起后由胶囊
+        # 自身切回 tts），所以同时看胶囊实际的歌词占用状态。
+        display_model = getattr(self.display, "display_model", None)
+        lyrics_on_capsule = bool(getattr(display_model, "musicLyricsActive", False))
+        if self._tts_owner == "music" or lyrics_on_capsule:
             self._tts_owner = None
             if hasattr(self.display, "set_music_lyrics_active"):
                 self.display.set_music_lyrics_active(False)
             if hasattr(self.display, "hide_tts"):
                 await self.display.hide_tts(delay=0.0)
-        return True
+            return True
+        return False
 
     async def _restore_music_lyrics_after_ui(self) -> None:
         """

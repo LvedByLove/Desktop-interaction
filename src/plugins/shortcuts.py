@@ -351,9 +351,7 @@ class PluginShortcutManager:
             await self.application.toggle_music_lyrics()
 
     async def _toggle_window(self):
-        """窗口显示/隐藏：若有歌词先收起，再展开输入框."""
-        if self.application:
-            await self.application.collapse_music_lyrics()
+        """窗口显示/隐藏：歌词由胶囊形态切换自然让出/恢复."""
         if self.display:
             await self.display.toggle_window_visibility()
 

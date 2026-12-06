@@ -166,11 +166,15 @@ Rectangle {
         idleInputTimer.restart()
     }
 
-    function hideInput() {
-        if (viewMode !== "input") return
+    function clearInputText() {
         idleInputTimer.stop()
         inputText.text = ""
         inputText.focus = false
+    }
+
+    function hideInput() {
+        if (viewMode !== "input") return
+        clearInputText()
         if (displayModel && displayModel.ttsVisible) {
             applyMode("tts")
         } else {

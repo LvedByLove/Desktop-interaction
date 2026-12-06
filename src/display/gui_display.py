@@ -394,6 +394,12 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         # 提醒结束（自动超时或点击收起）：此时才写入对话记录
         self._flush_pending_reminder_text()
         self.display_model.set_reminder_dismissible(False)
+
+        # 歌词仍占用胶囊（例如输入框打开期间播报结束）时保留 ttsVisible，
+        # 这样输入框收起后 hideInput() 能直接回到歌词，而不是缩成待机短横线。
+        if self.display_model.musicLyricsActive:
+            return
+
         self.display_model.set_tts_visible(False)
 
         root_object = self.qml_widget.rootObject() if self.qml_widget else None
@@ -498,21 +504,11 @@ class GuiDisplay(BaseDisplay, QObject, metaclass=CombinedMeta):
         """
         切换胶囊内文字输入状态.
 
-        若音乐歌词正在占用胶囊（或刚被收起但播报态还未退场），
-        先收起歌词并让胶囊回到待机态，再展开输入框。
+        音乐歌词占用胶囊时不做任何清理：只把形态切到 input，歌词文本与
+        ttsVisible 保持原样；输入框收起时 hideInput() 会直接回到 tts，
+        由 Python 侧的单段几何动画自然收缩成歌词胶囊。
         """
         root_object = self.qml_widget.rootObject() if self.qml_widget else None
-
-        force_hide_lyrics = bool(self.display_model.musicLyricsActive) or bool(
-            self.display_model.musicLyricsCollapsed
-            and root_object
-            and root_object.property("viewMode") == "tts"
-        )
-        if force_hide_lyrics:
-            self.display_model.set_music_lyrics_active(False)
-            self.display_model.set_tts_visible(False)
-            if root_object and root_object.property("viewMode") == "tts":
-                root_object.hideTts()
 
         if self.root:
             self.root.show()
